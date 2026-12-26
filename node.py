@@ -1,5 +1,5 @@
 
-"""Lab 2 - Part 1: Chat with Lamport clocks."""
+"""Lab 2 - Parts 1 and 2: Lamport and Vector clocks."""
 
 import json
 import os
@@ -19,18 +19,20 @@ PEERS = os.environ["PEERS"].split(",")
 
 # Shared node state
 lamport = 0
+vector_clock = {}
+
 messages = []
 received_ids = set()
 
 lock = threading.Lock()
 
 
-# One outgoing queue for each peer
+# Outgoing queues
 outboxes = {peer: Queue() for peer in PEERS}
 
 
 def send_worker(peer):
-    """Send messages to one peer and retry on failure."""
+    """Send messages to a peer and retry on failure."""
 
     while True:
         message = outboxes[peer].get()
@@ -42,7 +44,9 @@ def send_worker(peer):
                 request = urllib.request.Request(
                     f"http://{peer}/receive",
                     data=data,
-                    headers={"Content-Type": "application/json"},
+                    headers={
+                        "Content-Type": "application/json"
+                    },
                     method="POST"
                 )
 
@@ -66,13 +70,20 @@ def create_message(text):
     global lamport
 
     with lock:
+        # Part 1: Lamport clock
         lamport += 1
+
+        # Part 2: Vector clock
+        vector_clock[NODE_ID] = (
+            vector_clock.get(NODE_ID, 0) + 1
+        )
 
         message = {
             "id": str(uuid.uuid4()),
             "text": text,
             "from": NODE_ID,
-            "lamport": lamport
+            "lamport": lamport,
+            "vc": dict(vector_clock)
         }
 
         messages.append(message)
@@ -85,18 +96,33 @@ def create_message(text):
 
 
 def receive_message(message):
-    """Receive a message and update the Lamport clock."""
+    """Receive a message and update both clocks."""
 
     global lamport
 
     with lock:
         message_id = message["id"]
 
-        # Ignore duplicate messages
+        # Ignore duplicates
         if message_id in received_ids:
             return
 
-        lamport = max(lamport, message["lamport"]) + 1
+        # Part 1: Update Lamport clock
+        lamport = max(
+            lamport, message["lamport"]
+        ) + 1
+
+        # Part 2: Merge vector clocks
+        for node, counter in message["vc"].items():
+            vector_clock[node] = max(
+                vector_clock.get(node, 0),
+                counter
+            )
+
+        # Receiving is also an event
+        vector_clock[NODE_ID] = (
+            vector_clock.get(NODE_ID, 0) + 1
+        )
 
         received_ids.add(message_id)
         messages.append(message)
@@ -184,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-# Start one background worker for each peer
+# Start background workers
 for peer in PEERS:
     threading.Thread(
         target=send_worker,
