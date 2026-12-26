@@ -1,5 +1,5 @@
 
-"""Lab 2 - Parts 1 and 2: Lamport and Vector clocks."""
+"""Lab 2 - Parts 1-3: Lamport, Vector clocks and Causal order."""
 
 import json
 import os
@@ -23,6 +23,9 @@ vector_clock = {}
 
 messages = []
 received_ids = set()
+
+# Part 3: Messages waiting for their dependencies
+pending_messages = {}
 
 lock = threading.Lock()
 
@@ -78,12 +81,14 @@ def create_message(text):
             vector_clock.get(NODE_ID, 0) + 1
         )
 
+        # Part 3: Record causal dependencies
         message = {
             "id": str(uuid.uuid4()),
             "text": text,
             "from": NODE_ID,
             "lamport": lamport,
-            "vc": dict(vector_clock)
+            "vc": dict(vector_clock),
+            "deps": sorted(received_ids)
         }
 
         messages.append(message)
@@ -95,37 +100,86 @@ def create_message(text):
     return message
 
 
-def receive_message(message):
-    """Receive a message and update both clocks."""
+def can_deliver(message):
+    """Check whether all causal dependencies are present."""
+
+    dependencies = set(message.get("deps", []))
+
+    return dependencies.issubset(received_ids)
+
+
+def deliver_message(message):
+    """Deliver a message and update both clocks."""
 
     global lamport
+
+    # Part 1: Update Lamport clock
+    lamport = max(
+        lamport, message["lamport"]
+    ) + 1
+
+    # Part 2: Merge vector clocks
+    for node, counter in message["vc"].items():
+        vector_clock[node] = max(
+            vector_clock.get(node, 0),
+            counter
+        )
+
+    # Receiving is also an event
+    vector_clock[NODE_ID] = (
+        vector_clock.get(NODE_ID, 0) + 1
+    )
+
+    received_ids.add(message["id"])
+    messages.append(message)
+
+
+def process_pending():
+    """Deliver buffered messages when dependencies arrive."""
+
+    while True:
+        progress = False
+
+        for message_id, message in list(
+            pending_messages.items()
+        ):
+            if can_deliver(message):
+
+                deliver_message(message)
+
+                del pending_messages[message_id]
+
+                progress = True
+
+        if not progress:
+            break
+
+
+def receive_message(message):
+    """Receive a message and enforce causal order."""
 
     with lock:
         message_id = message["id"]
 
-        # Ignore duplicates
+        # Ignore already delivered messages
         if message_id in received_ids:
             return
 
-        # Part 1: Update Lamport clock
-        lamport = max(
-            lamport, message["lamport"]
-        ) + 1
+        # Ignore messages already in the buffer
+        if message_id in pending_messages:
+            return
 
-        # Part 2: Merge vector clocks
-        for node, counter in message["vc"].items():
-            vector_clock[node] = max(
-                vector_clock.get(node, 0),
-                counter
-            )
+        # Part 3: Check causal dependencies
+        if can_deliver(message):
 
-        # Receiving is also an event
-        vector_clock[NODE_ID] = (
-            vector_clock.get(NODE_ID, 0) + 1
-        )
+            deliver_message(message)
 
-        received_ids.add(message_id)
-        messages.append(message)
+            # New dependencies may unblock other messages
+            process_pending()
+
+        else:
+            # Wait until missing dependencies arrive
+            pending_messages[message_id] = message
 
 
 class Handler(BaseHTTPRequestHandler):
