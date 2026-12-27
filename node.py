@@ -1,5 +1,5 @@
 
-"""Lab 2 - Parts 1-3: Lamport, Vector clocks and Causal order."""
+"""Lab 2: logical clocks, replicated store and snapshot."""
 
 import json
 import os
@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # Node configuration
 NODE_ID = os.environ["NODE_ID"]
 PEERS = os.environ["PEERS"].split(",")
+PEER_NAMES = [peer.split(":")[0] for peer in PEERS]
 
 
 # Shared node state
@@ -28,6 +29,16 @@ received_ids = set()
 pending_messages = {}
 
 lock = threading.Lock()
+
+# Part 4: replicated store
+store = {}         # key -> list of {"value": ..., "vc": {...}}
+key_counters = {}  # key -> last counter this node used for the key
+
+# Part 6: bank account and snapshots
+balance = 1000
+snapshots = {}     # id -> what this node recorded
+next_seq = {}      # peer -> number of the last item sent to it
+last_seq = {}      # sender -> number of the last item handled from it
 
 
 # Outgoing queues
@@ -65,6 +76,115 @@ def send_worker(peer):
             time.sleep(0.3)
 
         outboxes[peer].task_done()
+
+
+def send(peer, item):
+    """Queue a store update, transfer or marker. Call with the lock held."""
+
+    next_seq[peer] = next_seq.get(peer, 0) + 1
+
+    outboxes[peer].put(
+        {**item, "src": NODE_ID, "seq": next_seq[peer]}
+    )
+
+
+# ---------- Part 4: replicated store ----------
+
+def covers(x, y):
+    """True if clock x is equal to or after clock y."""
+
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def add_version(key, new):
+    """Keep every version that no other version is after."""
+
+    versions = store.setdefault(key, [])
+
+    if any(covers(old["vc"], new["vc"]) for old in versions):
+        return
+
+    store[key] = [
+        old for old in versions
+        if not covers(new["vc"], old["vc"])
+    ] + [new]
+
+
+def put_value(key, value, context):
+    with lock:
+        clock = dict(context)
+
+        # Never use the same counter twice for a key
+        counter = max(
+            key_counters.get(key, 0), clock.get(NODE_ID, 0)
+        ) + 1
+        key_counters[key] = counter
+        clock[NODE_ID] = counter
+
+        version = {"value": value, "vc": clock}
+        add_version(key, version)
+
+        for peer in PEERS:
+            send(peer, {"type": "kv", "key": key, "version": version})
+
+
+# ---------- Part 6: Chandy-Lamport snapshot ----------
+
+def transfer(to, amount):
+    global balance
+
+    with lock:
+        balance -= amount
+
+        send(
+            PEERS[PEER_NAMES.index(to)],
+            {"type": "transfer", "amount": amount}
+        )
+
+
+def record_state(snapshot_id):
+    """Record own balance and send markers. Call with the lock held."""
+
+    snapshots[snapshot_id] = {
+        "balance": balance,
+        "in_flight": {name: [] for name in PEER_NAMES},
+        "waiting": set(PEER_NAMES)  # channels still being recorded
+    }
+
+    for peer in PEERS:
+        send(peer, {"type": "marker", "id": snapshot_id})
+
+
+def receive_item(item):
+    """Handle a store update, transfer or marker exactly once."""
+
+    global balance
+
+    with lock:
+        src = item["src"]
+
+        # A retry after a lost answer arrives twice
+        if item["seq"] <= last_seq.get(src, 0):
+            return
+
+        last_seq[src] = item["seq"]
+
+        if item["type"] == "kv":
+            add_version(item["key"], item["version"])
+
+        elif item["type"] == "transfer":
+            balance += item["amount"]
+
+            for snapshot in snapshots.values():
+                if src in snapshot["waiting"]:
+                    snapshot["in_flight"][src].append(item["amount"])
+
+        elif item["type"] == "marker":
+            if item["id"] not in snapshots:
+                record_state(item["id"])
+
+            # Nothing more from src belongs to this snapshot
+            snapshots[item["id"]]["waiting"].discard(src)
 
 
 def create_message(text):
@@ -222,6 +342,48 @@ class Handler(BaseHTTPRequestHandler):
                 200, {"messages": result}
             )
 
+        if self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+
+            with lock:
+                versions = list(store.get(key, []))
+
+            return self.reply(
+                200, {"versions": versions}
+            )
+
+        if self.path == "/balance":
+            with lock:
+                result = balance
+
+            return self.reply(
+                200, {"balance": result}
+            )
+
+        if self.path.startswith("/snapshot/"):
+            snapshot_id = self.path[len("/snapshot/"):]
+
+            with lock:
+                snapshot = snapshots.get(snapshot_id)
+
+                if snapshot:
+                    result = {
+                        "done": not snapshot["waiting"],
+                        "balance": snapshot["balance"],
+                        "in_flight": {
+                            name: list(amounts)
+                            for name, amounts
+                            in snapshot["in_flight"].items()
+                        }
+                    }
+
+            if not snapshot:
+                return self.reply(
+                    404, {"error": "unknown snapshot"}
+                )
+
+            return self.reply(200, result)
+
         return self.reply(
             404, {"error": "not implemented"}
         )
@@ -242,10 +404,38 @@ class Handler(BaseHTTPRequestHandler):
                 200, {"id": message["id"]}
             )
 
+        if self.path == "/transfer":
+            data = self.body()
+
+            if data.get("to") not in PEER_NAMES:
+                return self.reply(
+                    400, {"error": "unknown node"}
+                )
+
+            transfer(data["to"], data["amount"])
+
+            return self.reply(
+                200, {"ok": True}
+            )
+
+        if self.path == "/snapshot":
+            snapshot_id = str(uuid.uuid4())
+
+            with lock:
+                record_state(snapshot_id)
+
+            return self.reply(
+                200, {"id": snapshot_id}
+            )
+
         if self.path == "/receive":
             message = self.body()
 
-            receive_message(message)
+            # Chat messages have no "type"
+            if "type" in message:
+                receive_item(message)
+            else:
+                receive_message(message)
 
             return self.reply(
                 200, {"ok": True}
@@ -256,6 +446,19 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            data = self.body()
+
+            put_value(
+                self.path[len("/kv/"):],
+                data["value"],
+                data.get("context", {})
+            )
+
+            return self.reply(
+                200, {"ok": True}
+            )
+
         return self.reply(
             404, {"error": "not implemented"}
         )
