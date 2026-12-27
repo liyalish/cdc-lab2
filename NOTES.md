@@ -36,6 +36,8 @@ We decided to use separate FIFO outgoing queues for each peer with automatic ret
 
 **One bug I had, how I found it, and a link to the commit that fixed it:**
 
-During Part 1, all three tests initially failed because the POST /say endpoint returned HTTP 404. We found the problem by examining the pytest error output. We fixed it by implementing the required HTTP endpoints, Lamport clock updates, message creation, and message broadcasting. After the fix, all three Part 1 tests passed.
+During our final code review, we discovered that the causal ordering implementation used a list of message IDs (`deps`) instead of per-node message counters (`seen`), as specified in the README. Although all tests passed, the dependency metadata grew with the number of messages.
 
-Fix commit: https://github.com/liyalish/cdc-lab2/commit/c40d433
+We replaced the dependency list with per-node message counters, making the implementation more efficient and consistent with the assignment requirements. After the correction, all 14 automated tests passed.
+
+Fix commit: https://github.com/liyalish/cdc-lab2/commit/0bf2fa71f27fb2c0256fc60d00eeb61c350d8042
