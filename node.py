@@ -186,6 +186,14 @@ def receive_item(item):
             # Nothing more from src belongs to this snapshot
             snapshots[item["id"]]["waiting"].discard(src)
 
+def seen_counts():
+    counts = {}
+
+    for message in messages:
+        sender = message["from"]
+        counts[sender] = counts.get(sender, 0) + 1
+
+    return counts
 
 def create_message(text):
     """Create a local message and broadcast it."""
@@ -208,7 +216,7 @@ def create_message(text):
             "from": NODE_ID,
             "lamport": lamport,
             "vc": dict(vector_clock),
-            "deps": sorted(received_ids)
+            "seen": seen_counts()
         }
 
         messages.append(message)
@@ -223,9 +231,12 @@ def create_message(text):
 def can_deliver(message):
     """Check whether all causal dependencies are present."""
 
-    dependencies = set(message.get("deps", []))
+    local_seen = seen_counts()
 
-    return dependencies.issubset(received_ids)
+    return all(
+        local_seen.get(node, 0) >= count
+        for node, count in message["seen"].items()
+    )
 
 
 def deliver_message(message):
